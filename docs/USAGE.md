@@ -75,7 +75,7 @@ dev config add <name> -- <command...>
 dev config add <name> --append -- <command...>
 ```
 
-Config discovery checks the explicit `--file` first, then project-local `.dev/config.<os>.toml`, `.dev/config.toml`, legacy `tools/dev/config.<os>.toml`, legacy `tools/dev/config.toml`, and finally `~/.dev/config.toml`. If only the home default is missing, the CLI can proceed with an empty config for workflows that do not require configured tasks.
+Config discovery checks the explicit `--file` first, then the operator's per-repository `~/.agentctl/repos/<owner>/<repo>/dev.toml` (from the git `origin`; an error if the repository also has its own config), then project-local `.dev/config.<os>.toml`, `.dev/config.toml`, legacy `tools/dev/config.<os>.toml`, legacy `tools/dev/config.toml`, and finally `~/.dev/config.toml`. If only the home default is missing, the CLI can proceed with an empty config for workflows that do not require configured tasks.
 
 ## Language Setup
 

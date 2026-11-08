@@ -31,6 +31,7 @@ fn config_root_dir(config_path: &Utf8PathBuf) -> PathBuf {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConfigPathSource {
     Explicit,
+    Operator,
     Discovered,
     HomeDefault,
 }
@@ -39,6 +40,7 @@ impl ConfigPathSource {
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
             ConfigPathSource::Explicit => "explicit",
+            ConfigPathSource::Operator => "operator",
             ConfigPathSource::Discovered => "discovered",
             ConfigPathSource::HomeDefault => "home-default",
         }
@@ -49,6 +51,54 @@ impl ConfigPathSource {
 pub(crate) struct ResolvedConfigPath {
     pub(crate) path: Utf8PathBuf,
     pub(crate) source: ConfigPathSource,
+    /// The project root, when it is not the config's own folder (an operator config lives
+    /// outside the repository it configures).
+    pub(crate) root: Option<PathBuf>,
+}
+
+/// The operator's per-repository folders live under `~/.agentctl/repos/<owner>/<repo>/`,
+/// shared with `agentctl` (which keeps the PR review scope there). `AGENTCTL_HOME` replaces
+/// the home directory, as it does for `agentctl`.
+const OPERATOR_REPOSITORIES: [&str; 2] = [".agentctl", "repos"];
+const OPERATOR_CONFIG_FILE: &str = "dev.toml";
+
+/// The git repository around `cwd`: its root and its `origin` as `owner/repo`.
+fn git_repository(cwd: &Path) -> Option<(PathBuf, String)> {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?);
+    let origin = git(&["remote", "get-url", "origin"])?;
+    Some((root, repository_from_origin(&origin)?))
+}
+
+/// `owner/repo` from a git remote URL (`https://host/owner/repo(.git)` or `git@host:owner/repo(.git)`).
+fn repository_from_origin(origin: &str) -> Option<String> {
+    let path = match origin.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => origin.rsplit_once(':')?.1,
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    (!owner.is_empty() && !name.is_empty() && parts.next().is_none())
+        .then(|| format!("{owner}/{name}"))
+}
+
+fn operator_home() -> Option<PathBuf> {
+    std::env::var_os("AGENTCTL_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
 }
 
 fn normalize_external(cli: Cli) -> Result<Cli> {
@@ -201,94 +251,17 @@ impl CliContext {
     }
 
     pub(crate) fn resolve_config_path(&self) -> Result<ResolvedConfigPath> {
-        /// Return the platform suffix for config file selection.
-        fn platform_config_suffix() -> &'static str {
-            match std::env::consts::OS {
-                "linux" => "linux",
-                "windows" => "windows",
-                "macos" => "macos",
-                _ => "linux",
-            }
-        }
-
         if let Some(path) = &self.file {
             let path = Utf8PathBuf::from_path_buf(path.clone())
                 .map_err(|_| anyhow!("config path must be valid UTF-8"))?;
             return Ok(ResolvedConfigPath {
                 path,
                 source: ConfigPathSource::Explicit,
+                root: None,
             });
         }
 
-        if let Ok(cwd) = std::env::current_dir()
-            && let Ok(mut dir) = Utf8PathBuf::from_path_buf(cwd)
-        {
-            loop {
-                let platform_suffix = platform_config_suffix();
-
-                // .dev/ path — platform-specific first, then generic
-                let platform_preferred = dir
-                    .join(".dev")
-                    .join(format!("config.{}.toml", platform_suffix));
-                if platform_preferred.exists() {
-                    return Ok(ResolvedConfigPath {
-                        path: platform_preferred,
-                        source: ConfigPathSource::Discovered,
-                    });
-                }
-
-                let preferred = dir.join(".dev").join("config.toml");
-                if preferred.exists() {
-                    return Ok(ResolvedConfigPath {
-                        path: preferred,
-                        source: ConfigPathSource::Discovered,
-                    });
-                }
-
-                // Legacy tools/dev/ path — same priority
-                let legacy_platform = dir
-                    .join("tools")
-                    .join("dev")
-                    .join(format!("config.{}.toml", platform_suffix));
-                if legacy_platform.exists() {
-                    return Ok(ResolvedConfigPath {
-                        path: legacy_platform,
-                        source: ConfigPathSource::Discovered,
-                    });
-                }
-
-                let legacy = dir.join("tools").join("dev").join("config.toml");
-                if legacy.exists() {
-                    return Ok(ResolvedConfigPath {
-                        path: legacy,
-                        source: ConfigPathSource::Discovered,
-                    });
-                }
-
-                let Some(parent) = dir.parent() else {
-                    break;
-                };
-                dir = parent.to_path_buf();
-            }
-        }
-
-        let home = dirs::home_dir().ok_or_else(|| anyhow!("unable to determine home directory"))?;
-        let dev_dir = Utf8PathBuf::from_path_buf(home.join(".dev"))
-            .map_err(|_| anyhow!("config path must be valid UTF-8"))?;
-
-        let platform_path = dev_dir.join(format!("config.{}.toml", platform_config_suffix()));
-        if platform_path.exists() {
-            return Ok(ResolvedConfigPath {
-                path: platform_path,
-                source: ConfigPathSource::HomeDefault,
-            });
-        }
-
-        let path = dev_dir.join("config.toml");
-        Ok(ResolvedConfigPath {
-            path,
-            source: ConfigPathSource::HomeDefault,
-        })
+        resolve_discovered_config()
     }
 
     pub(crate) fn effective_language(
@@ -302,6 +275,134 @@ impl CliContext {
             .or_else(|| project_language.map(|s| s.to_owned()))
             .or_else(|| config.default_language.clone())
     }
+}
+
+/// Return the platform suffix for config file selection.
+fn platform_config_suffix() -> &'static str {
+    match std::env::consts::OS {
+        "linux" => "linux",
+        "windows" => "windows",
+        "macos" => "macos",
+        _ => "linux",
+    }
+}
+
+/// The config used when none is named with `--file`, in order: the operator's per-repository
+/// config, the nearest `.dev/` (or `tools/dev/`) config, then `~/.dev/`.
+pub(crate) fn resolve_discovered_config() -> Result<ResolvedConfigPath> {
+    let cwd = std::env::current_dir().context("reading the current directory")?;
+    resolve_config_in(&cwd, operator_home(), dirs::home_dir())
+}
+
+/// [`resolve_discovered_config`] from `cwd`, with the operator's home (holding `.agentctl/`)
+/// and the user's home (holding `.dev/`) given.
+fn resolve_config_in(
+    cwd: &Path,
+    operator_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<ResolvedConfigPath> {
+    let discovered = discover_config(cwd);
+
+    // A per-repository config kept by the operator, outside the repository. It is more
+    // specific than a workspace or home config above the repository, so it wins over
+    // those; a config inside the repository as well is ambiguous and an error.
+    if let Some((root, repository)) = git_repository(cwd)
+        && let Some(operator_home) = operator_home
+    {
+        let operator = OPERATOR_REPOSITORIES
+            .iter()
+            .fold(operator_home, |path, part| path.join(part))
+            .join(&repository)
+            .join(OPERATOR_CONFIG_FILE);
+        if operator.exists() {
+            let path = Utf8PathBuf::from_path_buf(operator)
+                .map_err(|_| anyhow!("config path must be valid UTF-8"))?;
+            if let Some(inside) = discovered
+                .as_ref()
+                .filter(|found| found.as_std_path().starts_with(&root))
+            {
+                bail!(
+                    "{repository} has two dev configs: {path} (operator) and {inside} (in the repository); remove one"
+                );
+            }
+            return Ok(ResolvedConfigPath {
+                path,
+                source: ConfigPathSource::Operator,
+                root: Some(root),
+            });
+        }
+    }
+
+    if let Some(path) = discovered {
+        return Ok(ResolvedConfigPath {
+            path,
+            source: ConfigPathSource::Discovered,
+            root: None,
+        });
+    }
+
+    let home = home.ok_or_else(|| anyhow!("unable to determine home directory"))?;
+    let dev_dir = Utf8PathBuf::from_path_buf(home.join(".dev"))
+        .map_err(|_| anyhow!("config path must be valid UTF-8"))?;
+
+    let platform_path = dev_dir.join(format!("config.{}.toml", platform_config_suffix()));
+    if platform_path.exists() {
+        return Ok(ResolvedConfigPath {
+            path: platform_path,
+            source: ConfigPathSource::HomeDefault,
+            root: None,
+        });
+    }
+
+    let path = dev_dir.join("config.toml");
+    Ok(ResolvedConfigPath {
+        path,
+        source: ConfigPathSource::HomeDefault,
+        root: None,
+    })
+}
+
+/// The nearest `.dev/` (or legacy `tools/dev/`) config at or above `cwd`.
+fn discover_config(cwd: &Path) -> Option<Utf8PathBuf> {
+    if let Ok(mut dir) = Utf8PathBuf::from_path_buf(cwd.to_path_buf()) {
+        loop {
+            let platform_suffix = platform_config_suffix();
+
+            // .dev/ path — platform-specific first, then generic
+            let platform_preferred = dir
+                .join(".dev")
+                .join(format!("config.{}.toml", platform_suffix));
+            if platform_preferred.exists() {
+                return Some(platform_preferred);
+            }
+
+            let preferred = dir.join(".dev").join("config.toml");
+            if preferred.exists() {
+                return Some(preferred);
+            }
+
+            // Legacy tools/dev/ path — same priority
+            let legacy_platform = dir
+                .join("tools")
+                .join("dev")
+                .join(format!("config.{}.toml", platform_suffix));
+            if legacy_platform.exists() {
+                return Some(legacy_platform);
+            }
+
+            let legacy = dir.join("tools").join("dev").join("config.toml");
+            if legacy.exists() {
+                return Some(legacy);
+            }
+
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            dir = parent.to_path_buf();
+        }
+    }
+
+    None
 }
 
 impl From<&Cli> for CliContext {
@@ -330,6 +431,10 @@ pub(crate) struct AppState {
 impl AppState {
     pub(crate) fn new(ctx: CliContext) -> Result<Self> {
         let resolved = ctx.resolve_config_path()?;
+        let config_root = resolved
+            .root
+            .clone()
+            .unwrap_or_else(|| config_root_dir(&resolved.path));
         let config_path = resolved.path;
         let config_source = resolved.source;
         let config = if config_source == ConfigPathSource::HomeDefault && !config_path.exists() {
@@ -337,7 +442,6 @@ impl AppState {
         } else {
             config::load_from_path(&config_path)?
         };
-        let config_root = config_root_dir(&config_path);
 
         let requested_project = ctx
             .project
@@ -402,4 +506,90 @@ pub(crate) fn exit_code_display(status: std::process::ExitStatus) -> String {
         .code()
         .map(|code| code.to_string())
         .unwrap_or_else(|| "terminated".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("running git")
+            .status;
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A git repository `owner/repo` inside a workspace with its own `.dev/config.toml`,
+    /// and an operator home holding the repository's `dev.toml`.
+    fn layout() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let repo = workspace.join("repo");
+        std::fs::create_dir_all(workspace.join(".dev")).unwrap();
+        std::fs::write(workspace.join(".dev/config.toml"), "").unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/repo.git",
+            ],
+        );
+        let operator_home = temp.path().join("operator");
+        let operator = operator_home.join(".agentctl/repos/owner/repo");
+        std::fs::create_dir_all(&operator).unwrap();
+        std::fs::write(operator.join("dev.toml"), "").unwrap();
+        let repo = repo.canonicalize().unwrap();
+        (temp, repo, operator_home, operator.join("dev.toml"))
+    }
+
+    #[test]
+    fn the_operator_config_wins_over_configs_above_the_repository() {
+        let (_temp, repo, operator_home, operator) = layout();
+        let resolved = resolve_config_in(&repo, Some(operator_home), None).unwrap();
+        assert_eq!(resolved.source, ConfigPathSource::Operator);
+        assert_eq!(resolved.path.as_std_path(), operator);
+        assert_eq!(resolved.root.as_deref(), Some(repo.as_path()));
+    }
+
+    #[test]
+    fn an_operator_config_and_one_in_the_repository_is_an_error() {
+        let (_temp, repo, operator_home, _) = layout();
+        std::fs::create_dir_all(repo.join(".dev")).unwrap();
+        std::fs::write(repo.join(".dev/config.toml"), "").unwrap();
+        let error = resolve_config_in(&repo, Some(operator_home), None).unwrap_err();
+        assert!(error.to_string().contains("owner/repo has two dev configs"));
+    }
+
+    #[test]
+    fn without_an_operator_config_the_nearest_config_is_used() {
+        let (_temp, repo, _, _) = layout();
+        let empty = tempfile::tempdir().unwrap();
+        let resolved = resolve_config_in(&repo, Some(empty.path().to_path_buf()), None).unwrap();
+        assert_eq!(resolved.source, ConfigPathSource::Discovered);
+        assert!(resolved.path.ends_with("workspace/.dev/config.toml"));
+    }
+
+    #[test]
+    fn origins_name_one_owner_and_repository() {
+        for origin in [
+            "https://github.com/owner/repo",
+            "https://github.com/owner/repo.git",
+            "git@github.com:owner/repo.git",
+            "ssh://git@github.com/owner/repo.git",
+        ] {
+            assert_eq!(
+                repository_from_origin(origin).as_deref(),
+                Some("owner/repo")
+            );
+        }
+        assert_eq!(repository_from_origin("https://github.com/owner"), None);
+        assert_eq!(repository_from_origin("https://host/a/b/c"), None);
+    }
 }

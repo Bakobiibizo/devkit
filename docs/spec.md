@@ -93,11 +93,14 @@ Core fields:
 Config discovery order:
 
 1. Explicit `--file`.
-2. `.dev/config.<os>.toml`.
-3. `.dev/config.toml`.
-4. `tools/dev/config.<os>.toml`.
-5. `tools/dev/config.toml`.
-6. `~/.dev/config.toml`.
+2. The operator config `~/.agentctl/repos/<owner>/<repo>/dev.toml`, where `<owner>/<repo>` is the enclosing git repository's `origin` (`AGENTCTL_HOME` replaces the home directory, as for `agentctl`). The project root is the repository root. It wins over configs found above the repository (steps 3–6 in a workspace or home folder); a discovered config inside the repository as well is an error.
+3. `.dev/config.<os>.toml`.
+4. `.dev/config.toml`.
+5. `tools/dev/config.<os>.toml`.
+6. `tools/dev/config.toml`.
+7. `~/.dev/config.toml`.
+
+The operator folder keeps per-repository configuration on the operator's machine instead of in each repository; `agentctl task pr-review` reads its review scope from the same folder (`review-scope.md`).
 
 Missing explicit or discovered config is an error. Missing home-default config is treated as an empty config for command families that can run without configured tasks.
 

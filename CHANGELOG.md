@@ -4,6 +4,7 @@
 
 ### Added
 
+- Config discovery reads an operator config, `~/.agentctl/repos/<owner>/<repo>/dev.toml`, keyed by the git `origin`, before configs in the repository or above it; the repository root is the project root. A config inside the repository as well is an error. `dev config path` reports it as `operator`. The help screen now uses the same discovery.
 - Added `dev ci install`, which writes `.github/workflows/dev-ci.yml`: a `dev ci` job on a self-hosted runner (default labels `self-hosted, linux, arm64`) that uses the runner's global `dev`, and a PR review job that runs `agentctl task pr-review` on the exact PR head after `dev ci` passes, for non-draft same-repository pull requests. No `dev` binary is vendored into the repository. Options: `--force`, `--runs-on`, `--branch`, `--no-review`, `--review-agent`, `--confidence-threshold`.
 
 ## 2026-06-12 - v0.4.0

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 
@@ -100,16 +100,9 @@ fn resolve_help_config_path(args: &[std::ffi::OsString]) -> Option<PathBuf> {
         }
     }
 
-    let cwd = std::env::current_dir().ok()?;
-    for dir in cwd.ancestors() {
-        for candidate in config_candidates(dir) {
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    dirs::home_dir().map(|home| home.join(".dev").join("config.toml"))
+    crate::dispatch::resolve_discovered_config()
+        .ok()
+        .map(|resolved| resolved.path.into_std_path_buf())
 }
 
 fn first_task_name(cfg: &config::DevConfig) -> Option<&str> {
@@ -165,11 +158,4 @@ fn pipeline_names(pipelines: &config::Pipelines) -> Vec<&'static str> {
         names.push("ci");
     }
     names
-}
-
-fn config_candidates(dir: &Path) -> [PathBuf; 2] {
-    [
-        dir.join(".dev").join("config.toml"),
-        dir.join("tools").join("dev").join("config.toml"),
-    ]
 }
